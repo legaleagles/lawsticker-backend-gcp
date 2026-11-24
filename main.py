@@ -10260,6 +10260,45 @@ def rate_page():
     return jsonify({"ok": True, "n": e["n"], "avg": round(e["s"] / e["n"], 2) if e["n"] else 0})
 
 
+QUIZ_STATS_FILE = "data/quiz-stats.json"
+_QUIZ_HITS = {}
+
+
+@app.route('/api/quiz-event', methods=['POST'])
+def quiz_event():
+    """Counts practice-quiz completions and certificate shares (aggregates only,
+    no names or IPs stored) in data/quiz-stats.json on the site repo."""
+    ua = request.headers.get("User-Agent", "")
+    if not ua or _VISIT_BOT_RE.search(ua):
+        return jsonify({"ok": False}), 400
+    body = request.get_json(force=True, silent=True) or {}
+    quiz = str(body.get("q") or "")
+    ev = str(body.get("e") or "")
+    if quiz not in ("ethics",) or ev not in ("test", "share"):
+        return jsonify({"ok": False, "error": "bad event"}), 400
+    ip, now = get_client_ip(), time.time()
+    hits = [t for t in _QUIZ_HITS.get(ip, []) if now - t < 3600]
+    if len(hits) >= 30:
+        return jsonify({"ok": False}), 429
+    hits.append(now); _QUIZ_HITS[ip] = hits
+    token = os.environ.get("SITE_REPO_TOKEN")
+    if not token:
+        return jsonify({"ok": False, "error": "Not configured"}), 503
+    key = "tests" if ev == "test" else "shares"
+
+    def update(data):
+        data = data if isinstance(data, dict) else {}
+        q = data.setdefault(quiz, {"tests": 0, "shares": 0})
+        q[key] = int(q.get(key, 0)) + 1
+        data["updated"] = datetime.now(timezone.utc).isoformat()
+        return data
+    try:
+        data = github_get_put_with_retry(QUIZ_STATS_FILE, token, update, f"Quiz {quiz}: +1 {key}")
+    except Exception:
+        return jsonify({"ok": False}), 502
+    return jsonify({"ok": True, **data.get(quiz, {})})
+
+
 # ---------------------------------------------------------------------------
 # All-time site numbers for the homepage, from GA4 (which has the history
 # since the site launched - the visitor log only started in Nov 2026).
