@@ -6909,6 +6909,182 @@ def live_users():
     return jsonify(out)
 
 
+# ---------------------------------------------------------------------------
+# Traffic summary: one builder used by the Telegram digest and by the
+# admin live page (/api/traffic-summary). Real totals come from a report
+# with no dimension (summing per-page users double-counts people who read
+# several pages). "Yesterday" means the full previous day, not yesterday
+# plus today so far. The previous period is fetched alongside for change.
+# ---------------------------------------------------------------------------
+_TS_CACHE = {}
+SECTION_RULES = [
+    ("Sem 1 notes", re.compile(r"^/sem1")),
+    ("Sem 5 study notes", re.compile(r"^/(exam-answer-notes|visual-notes|quick-revision|top-10-answers|ethics-viva|cpc|bnss|banking|adr|ethics|case/|nyaya|swipe|chitra)")),
+    ("Mock tests & AIBE", re.compile(r"^/(exam\.html|mock|aibe)")),
+    ("Eklavya", re.compile(r"eklavya")),
+    ("Tools", re.compile(r"^/(jewellery|metal|resume|sarukulu|age-calculator|calculator|tools)")),
+    ("Homepage", re.compile(r"^/(index\.html)?$")),
+]
+
+
+def _section_of(path):
+    for name, rx in SECTION_RULES:
+        if rx.search(path or ""):
+            return name
+    return "Rights, scams & other"
+
+
+def _ts_rows(res):
+    out = []
+    for r in res.get("rows", []):
+        out.append(([d["value"] for d in r.get("dimensionValues", [])],
+                    [float(m["value"]) for m in r.get("metricValues", [])]))
+    return out
+
+
+def build_traffic_summary(days=1):
+    days = max(1, min(int(days), 90))
+    hit = _TS_CACHE.get(days)
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    pid = os.environ.get("GA4_PROPERTY_ID")
+    if not pid:
+        raise RuntimeError("GA4_PROPERTY_ID not set")
+    tok = _get_gcp_access_token()
+    cur = {"startDate": f"{days}daysAgo", "endDate": "yesterday"}
+    prev = {"startDate": f"{2 * days}daysAgo", "endDate": f"{days + 1}daysAgo"}
+    mets = ["activeUsers", "newUsers", "sessions", "screenPageViews", "averageSessionDuration", "engagementRate"]
+
+    def total(rng):
+        rows = _ts_rows(_ga4_report_raw(pid, tok, {"dateRanges": [rng], "metrics": [{"name": m} for m in mets]}))
+        v = rows[0][1] if rows else [0] * len(mets)
+        return dict(zip(mets, v))
+
+    def dim(d, metric, limit, extra=None):
+        body = {"dateRanges": [cur], "dimensions": [{"name": d}], "metrics": [{"name": metric}] + [{"name": m} for m in (extra or [])],
+                "orderBys": [{"metric": {"metricName": metric}, "desc": True}], "limit": limit}
+        return _ts_rows(_ga4_report_raw(pid, tok, body))
+
+    now_t, prev_t = total(cur), total(prev)
+    pages_raw = dim("pagePath", "screenPageViews", 250, ["activeUsers", "userEngagementDuration"])
+    merged = {}
+    for d, m in pages_raw:
+        p = d[0].split("?")[0] or "/"
+        e = merged.setdefault(p, [0, 0, 0])
+        e[0] += m[0]; e[1] += m[1]; e[2] += m[2]
+    pages = [{"path": p, "views": int(v[0]), "users": int(v[1]), "avg_secs": int(v[2] / v[1]) if v[1] else 0, "section": _section_of(p)}
+             for p, v in sorted(merged.items(), key=lambda x: -x[1][0])]
+    sections = {}
+    for pg in pages:
+        sections[pg["section"]] = sections.get(pg["section"], 0) + pg["views"]
+    channels = [{"name": d[0], "sessions": int(m[0])} for d, m in dim("sessionDefaultChannelGroup", "sessions", 8)]
+    sources = [{"name": d[0], "sessions": int(m[0])} for d, m in dim("sessionSource", "sessions", 8)]
+    devices = [{"name": d[0], "users": int(m[0])} for d, m in dim("deviceCategory", "activeUsers", 5)]
+    cities = [{"name": d[0], "users": int(m[0])} for d, m in dim("city", "activeUsers", 10) if d[0] and d[0] != "(not set)"][:6]
+    quiz = {}
+    try:
+        q, _ = github_get("data/quiz-stats.json", os.environ.get("SITE_REPO_TOKEN"), timeout=8)
+        quiz = (q or {}).get("ethics", {})
+    except Exception:
+        pass
+    out = {
+        "ok": True, "days": days,
+        "label": "yesterday" if days == 1 else f"last {days} days",
+        "range": {"from": (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30) - timedelta(days=days)).strftime("%d %b"),
+                  "to": (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30) - timedelta(days=1)).strftime("%d %b %Y")},
+        "totals": {k: round(v, 3) for k, v in now_t.items()},
+        "previous": {k: round(v, 3) for k, v in prev_t.items()},
+        "sections": sorted(({"name": k, "views": v} for k, v in sections.items()), key=lambda x: -x["views"]),
+        "pages": pages[:25],
+        "channels": channels, "sources": sources, "devices": devices, "cities": cities,
+        "quiz": {"tests": int(quiz.get("tests", 0)), "shares": int(quiz.get("shares", 0))},
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _TS_CACHE[days] = (time.time(), out)
+    return out
+
+
+@app.route('/api/traffic-summary', methods=['GET'])
+def traffic_summary():
+    try:
+        days = int(request.args.get("days", 1))
+    except ValueError:
+        days = 1
+    try:
+        return jsonify(build_traffic_summary(days))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)[:200]}), 502
+
+
+def _fmt_dur(s):
+    s = int(s)
+    return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def _chg(cur, prev):
+    if not prev:
+        return ""
+    pct = round((cur - prev) / prev * 100)
+    return f" (🔺{pct}%)" if pct > 0 else f" (🔻{abs(pct)}%)" if pct < 0 else " (➖)"
+
+
+def format_traffic_message(s, analysis=None):
+    t, p = s["totals"], s["previous"]
+    U, N, S, V = int(t["activeUsers"]), int(t["newUsers"]), int(t["sessions"]), int(t["screenPageViews"])
+    vs = "the day before" if s["days"] == 1 else f"the previous {s['days']} days"
+    L = [f"📊 <b>Site traffic — {s['label']}</b> ({s['range']['to'] if s['days'] == 1 else s['range']['from'] + ' – ' + s['range']['to']})", ""]
+    L.append(f"👥 <b>{U}</b> people{_chg(U, p['activeUsers'])} · {N} new, {max(U - N, 0)} returning")
+    L.append(f"🔁 {S} visits · 👁️ {V} page views{_chg(V, p['screenPageViews'])} · {V / U:.1f} pages per person" if U else f"🔁 {S} visits · 👁️ {V} page views")
+    L.append(f"⏱️ Avg visit {_fmt_dur(t['averageSessionDuration'])} · {round(t['engagementRate'] * 100)}% of visits engaged")
+    L.append(f"<i>Change is vs {vs}.</i>")
+    if s["sections"]:
+        L.append("\n📂 <b>Where the views went</b>")
+        for x in s["sections"]:
+            L.append(f"  • {x['name']}: {x['views']} ({round(x['views'] / V * 100) if V else 0}%)")
+    L.append("\n🔝 <b>Top pages</b> (views · people · avg time)")
+    for x in s["pages"][:10]:
+        L.append(f"  • {x['path']} — {x['views']} · {x['users']} · {_fmt_dur(x['avg_secs'])}")
+    if s["channels"]:
+        tot = sum(c["sessions"] for c in s["channels"]) or 1
+        L.append("\n🚪 <b>How they arrived</b>: " + " · ".join(f"{c['name']} {round(c['sessions'] / tot * 100)}%" for c in s["channels"][:5]))
+    if s["sources"]:
+        L.append("🔗 Top sources: " + " · ".join(f"{c['name']} {c['sessions']}" for c in s["sources"][:5]))
+    if s["devices"]:
+        tot = sum(d["users"] for d in s["devices"]) or 1
+        L.append("📱 Devices: " + " · ".join(f"{d['name']} {round(d['users'] / tot * 100)}%" for d in s["devices"]))
+    if s["cities"]:
+        L.append("🏙️ Cities: " + " · ".join(f"{c['name']} {c['users']}" for c in s["cities"][:5]))
+    q = s.get("quiz") or {}
+    if q.get("tests") or q.get("shares"):
+        L.append(f"\n🎓 Ethics quiz (all time): {q.get('tests', 0)} taken · {q.get('shares', 0)} certificates shared")
+    L.append("\n🟢 Live view: lawsticker-ai.com/admin/live.html")
+    if analysis:
+        L.append(f"\n🤖 <b>What it means</b>\n{analysis}")
+    return "\n".join(L)
+
+
+def build_traffic_analysis_prompt(s):
+    t = s["totals"]
+    pages = "\n".join(f"{x['path']} [{x['section']}]: {x['views']} views, {x['users']} people, avg {x['avg_secs']}s" for x in s["pages"][:15])
+    secs = ", ".join(f"{x['name']} {x['views']}" for x in s["sections"])
+    ch = ", ".join(f"{c['name']} {c['sessions']}" for c in s["channels"])
+    return f"""You are writing a short note for the owner of lawsticker-ai.com, a free Indian legal-help and LLB study website, about traffic for {s['label']} ({s['range']['from']} to {s['range']['to']}).
+
+Totals: {int(t['activeUsers'])} people ({int(t['newUsers'])} new), {int(t['sessions'])} visits, {int(t['screenPageViews'])} page views, average visit {int(t['averageSessionDuration'])}s, engagement rate {round(t['engagementRate']*100)}%.
+Previous period: {int(s['previous']['activeUsers'])} people, {int(s['previous']['screenPageViews'])} page views.
+Views by section: {secs}
+Channels (sessions): {ch}
+Top pages:
+{pages}
+
+Facts about the site, so you don't misread the data:
+- /sem1-exam-answer-notes.html (first-semester notes) and /exam-answer-notes.html (fifth-semester notes) are different pages for different student batches. Never call them duplicates. Different paths are always different pages.
+- Students share links in WhatsApp groups; that usually shows up as Direct traffic.
+- Page counts are not user journeys: never say people moved from one page to another.
+
+Write 3 to 4 plain sentences: what stood out, how it compares with the previous period, and one specific, low-effort thing worth trying next. If there are fewer than 50 people, say the sample is small. Don't use the words "proves" or "confirms". No headings, no bullet points."""
+
+
 GA4_DIGEST_STATE_FILE = "ga4-digest-state.json"
 
 
@@ -6955,99 +7131,33 @@ def ga4_daily_digest():
     do_analyze = request.args.get("analyze") == "1"
 
     try:
-        access_token = _get_gcp_access_token()
-        report = _ga4_run_report(property_id, access_token, days=days)
+        summary = build_traffic_summary(days)
     except urllib.error.HTTPError as he:
         body = he.read().decode()
         return jsonify({"ok": False, "error": f"GA4 API error {he.code}: {body[:400]}"}), 502
     except Exception as e:
         return jsonify({"ok": False, "error": f"Could not fetch GA4 data: {str(e)[:300]}"}), 502
-
-    rows = report.get("rows", [])
+    rows = summary["pages"]
+    analysis = None
     if not rows:
-        msg = f"📊 <b>Site traffic — last {days} day(s)</b>\n\nNo traffic recorded in this window."
+        msg = f"📊 <b>Site traffic — {summary['label']}</b>\n\nNo traffic recorded in this window."
     else:
-        total_views = sum(int(r["metricValues"][0]["value"]) for r in rows)
-        total_users = sum(int(r["metricValues"][1]["value"]) for r in rows)
-
-        eklavya_rows = [r for r in rows if "eklavya" in r["dimensionValues"][0]["value"].lower()]
-        other_rows = [r for r in rows if r not in eklavya_rows][:10]
-
-        period_label = "yesterday" if days == 1 else f"last {days} days"
-
-        # Extended: day-over-day trend, same arrow-indicator style already
-        # used for petrol/gold in the other Telegram digest.
-        try:
-            state, sha = github_get(GA4_DIGEST_STATE_FILE, os.environ.get("SITE_REPO_TOKEN"), timeout=8)
-        except Exception:
-            state, sha = None, None
-        prev = (state or {}).get(f"days_{days}", {})
-        views_arrow = arrow_digest(total_views, prev.get("views"), unit="") if prev.get("views") is not None else ""
-        users_arrow = arrow_digest(total_users, prev.get("users"), unit="") if prev.get("users") is not None else ""
-
-        lines = [f"📊 <b>Site traffic — {period_label}</b>",
-                 f"👥 {total_users} users{users_arrow} · 👁️ {total_views} page views{views_arrow} (top 25 pages)\n"]
-
-        lines.append("<b>Top pages:</b>")
-        top_pages_lines = []
-        for r in other_rows:
-            path = r["dimensionValues"][0]["value"]
-            views = r["metricValues"][0]["value"]
-            line = f"  • {path} — {views} views"
-            lines.append(line)
-            top_pages_lines.append(line)
-
-        eklavya_views = 0
-        eklavya_lines = []
-        if eklavya_rows:
-            eklavya_views = sum(int(r["metricValues"][0]["value"]) for r in eklavya_rows)
-            lines.append(f"\n🏹 <b>Eklavya pages: {eklavya_views} total views</b>")
-            for r in eklavya_rows[:10]:
-                path = r["dimensionValues"][0]["value"]
-                views = r["metricValues"][0]["value"]
-                line = f"  • {path} — {views} views"
-                lines.append(line)
-                eklavya_lines.append(line)
-        else:
-            lines.append("\n🏹 <b>Eklavya pages:</b> no recorded views in this window.")
-
-        if do_analyze:
-            gemini_key = os.environ.get("GEMINI_API_KEY")
-            if gemini_key:
+        if do_analyze and os.environ.get("GEMINI_API_KEY"):
+            try:
+                payload = json.dumps({"contents": [{"parts": [{"text": build_traffic_analysis_prompt(summary)}]}],
+                                      "generationConfig": {"maxOutputTokens": 500}}).encode()
+                req = urllib.request.Request(f"{GEMINI_URL}?key={os.environ.get('GEMINI_API_KEY')}", data=payload,
+                                             headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    result = json.loads(resp.read().decode())
                 try:
-                    prompt = build_ga4_analysis_prompt(
-                        period_label, total_users, total_views,
-                        "\n".join(top_pages_lines) or "(none)",
-                        eklavya_views, "\n".join(eklavya_lines) or "(no Eklavya views)"
-                    )
-                    payload = json.dumps({
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"maxOutputTokens": 400},
-                    }).encode()
-                    req = urllib.request.Request(
-                        f"{GEMINI_URL}?key={gemini_key}",
-                        data=payload, headers={"Content-Type": "application/json"}, method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=30) as resp:
-                        result = json.loads(resp.read().decode())
-                    try:
-                        log_ai_call("ga4_daily_digest_analysis", GEMINI_MODEL, result.get("usageMetadata"), os.environ.get("SITE_REPO_TOKEN"))
-                    except Exception:
-                        pass
-                    analysis_text = result["candidates"][0]["content"]["parts"][0]["text"].strip()
-                    lines.append(f"\n🤖 <b>Analysis</b>\n{analysis_text}")
-                except Exception as ge:
-                    lines.append(f"\n🤖 <i>Analysis unavailable: {str(ge)[:150]}</i>")
-
-        msg = "\n".join(lines)
-
-        # Save today's numbers as tomorrow's comparison point.
-        try:
-            new_state = state or {}
-            new_state[f"days_{days}"] = {"views": total_views, "users": total_users}
-            github_put(GA4_DIGEST_STATE_FILE, os.environ.get("SITE_REPO_TOKEN"), new_state, sha, "GA4 digest state update", timeout=15)
-        except Exception:
-            pass
+                    log_ai_call("ga4_daily_digest_analysis", GEMINI_MODEL, result.get("usageMetadata"), os.environ.get("SITE_REPO_TOKEN"))
+                except Exception:
+                    pass
+                analysis = result["candidates"][0]["content"]["parts"][0]["text"].strip().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            except Exception as ge:
+                analysis = f"<i>Analysis unavailable: {str(ge)[:150]}</i>"
+        msg = format_traffic_message(summary, analysis)
 
     try:
         send_telegram_to_all(bot_token, chat_id_config, msg[:4000])
