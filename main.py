@@ -10400,6 +10400,12 @@ def quiz_event():
         data = data if isinstance(data, dict) else {}
         q = data.setdefault(quiz, {"tests": 0, "shares": 0})
         q[key] = int(q.get(key, 0)) + 1
+        day = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
+        days = q.setdefault("days", {})
+        d = days.setdefault(day, {"tests": 0, "shares": 0})
+        d[key] = int(d.get(key, 0)) + 1
+        for old in sorted(days)[:-30]:
+            days.pop(old, None)
         data["updated"] = datetime.now(timezone.utc).isoformat()
         return data
     try:
