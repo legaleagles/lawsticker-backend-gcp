@@ -6773,6 +6773,16 @@ def _ga4_run_report(property_id, access_token, days=1, limit=25):
 # user-level data, so it is safe to serve publicly. Cached for an hour so
 # homepage traffic never burns GA4 API quota.
 # ---------------------------------------------------------------------------
+FEATURE_GROUPS = {
+    "exam-answer-notes": r"/(exam-answer-notes\.html|visual-notes/.*|story-notes/.*|quick-revision/.*|top-10-answers\.html|exam-book/.*|ethics-viva\.html|(cpc|bnss|banking|ethics)-hub\.html|cpc-bnss-twin\.html|case/.*)",
+    "aibe": r"/(aibe[a-z-]*\.html)",
+    "mock-hub": r"/(mock-hub\.html|exam\.html)",
+    "cpc-mindmap": r"/(cpc-mindmap\.html|visual-notes/cpc-.*)",
+    "bnss-mindmap": r"/(bnss-mindmap\.html|visual-notes/bnss-.*)",
+    "banking-mindmap": r"/(banking-mindmap\.html|visual-notes/banking-.*)",
+    "adr-mindmap": r"/(adr-mindmap\.html|visual-notes/adr-.*)",
+    "ethics-mindmap": r"/(ethics-mindmap\.html|visual-notes/ethics-.*)",
+}
 _TOP_PAGES_CACHE = {}
 _TOP_PAGES_TTL = 3600
 
@@ -6810,6 +6820,22 @@ def top_pages():
         m = merged.setdefault(slug, {"slug": slug, "views": 0, "users": 0})
         m["views"] += v
         m["users"] += u
+    # A homepage card stands for a whole feature, not one page: count the
+    # unique people who opened any page of that feature (one GA4 query per
+    # group, no dimension, so a person reading ten pages counts once).
+    for slug, rx in FEATURE_GROUPS.items():
+        try:
+            res = _ga4_report_raw(property_id, token, {
+                "dateRanges": [{"startDate": f"{days}daysAgo", "endDate": "today"}],
+                "metrics": [{"name": "activeUsers"}, {"name": "screenPageViews"}],
+                "dimensionFilter": {"filter": {"fieldName": "pagePath", "stringFilter": {"matchType": "FULL_REGEXP", "value": rx}}}})
+            row = (res.get("rows") or [None])[0]
+            if row:
+                u = int(row["metricValues"][0]["value"]); v = int(row["metricValues"][1]["value"])
+                m = merged.setdefault(slug, {"slug": slug, "views": 0, "users": 0})
+                m["users"] = max(m["users"], u); m["views"] = max(m["views"], v); m["group"] = True
+        except Exception:
+            pass
     pages = sorted(merged.values(), key=lambda x: -x["views"])[:60]
     out = {"ok": True, "days": days, "pages": pages,
            "generated_at": datetime.now(timezone.utc).isoformat()}
