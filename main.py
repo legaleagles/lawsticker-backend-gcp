@@ -10444,7 +10444,7 @@ def quiz_event():
 # ---------------------------------------------------------------------------
 # All-time site numbers for the homepage, from GA4 (which has the history
 # since the site launched - the visitor log only started in Nov 2026).
-# Aggregates only; cached 6 hours.
+# Aggregates only; cached 1 hour.
 # ---------------------------------------------------------------------------
 _SITE_STATS_CACHE = {"t": 0, "data": None}
 
@@ -10461,7 +10461,11 @@ def _ga4_report_raw(property_id, token, body):
 @app.route('/api/site-stats', methods=['GET'])
 def site_stats():
     now = time.time()
-    if _SITE_STATS_CACHE["data"] and now - _SITE_STATS_CACHE["t"] < 6 * 3600:
+    # Fresh for 1 hour. After a failed refresh, keep serving the last good
+    # numbers (marked stale) and retry at most every 10 minutes.
+    if _SITE_STATS_CACHE["data"] and now - _SITE_STATS_CACHE["t"] < 3600:
+        return jsonify(_SITE_STATS_CACHE["data"])
+    if _SITE_STATS_CACHE["data"] and now - _SITE_STATS_CACHE.get("fail_t", 0) < 600:
         return jsonify(_SITE_STATS_CACHE["data"])
     property_id = os.environ.get("GA4_PROPERTY_ID")
     if not property_id:
@@ -10475,9 +10479,12 @@ def site_stats():
               "metrics": [{"name": "activeUsers"}]})
         first = _ga4_report_raw(property_id, token, {"dateRanges": rng, "dimensions": [{"name": "date"}],
               "metrics": [{"name": "sessions"}], "orderBys": [{"dimension": {"dimensionName": "date"}}], "limit": 1})
-    except Exception:
+    except Exception as e:
+        print(f"site-stats: GA4 refresh failed: {type(e).__name__}: {e}", flush=True)
+        _SITE_STATS_CACHE["fail_t"] = now
         if _SITE_STATS_CACHE["data"]:
-            return jsonify(_SITE_STATS_CACHE["data"])
+            stale = dict(_SITE_STATS_CACHE["data"], stale=True)
+            return jsonify(stale)
         return jsonify({"ok": False, "error": "GA4 unavailable"}), 502
     mv = (tot.get("rows") or [{}])[0].get("metricValues", [{"value": 0}] * 3)
     users, views, sessions = (int(float(x["value"])) for x in mv)
@@ -10493,8 +10500,10 @@ def site_stats():
            "returning_users": returning, "returning_pct": round(100 * returning / users) if users else 0,
            "since": since, "source": "Google Analytics 4",
            "generated_at": datetime.now(timezone.utc).isoformat()}
-    _SITE_STATS_CACHE.update(t=now, data=out)
-    return jsonify(out)
+    _SITE_STATS_CACHE.update(t=now, data=out, fail_t=0)
+    resp = jsonify(out)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 if os.environ.get("K_SERVICE"):  # only on Cloud Run, not in local tests
