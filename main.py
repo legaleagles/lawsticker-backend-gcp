@@ -6944,7 +6944,7 @@ def live_users():
 # ---------------------------------------------------------------------------
 _TS_CACHE = {}
 SECTION_RULES = [
-    ("Sem 1 notes", re.compile(r"^/sem1")),
+    ("Sem 1 notes", re.compile(r"^/(sem1|visual-notes/sem1/|downloads/notes/sem1/)")),
     ("Sem 5 study notes", re.compile(r"^/(exam-answer-notes|visual-notes|quick-revision|top-10-answers|ethics-viva|cpc|bnss|banking|adr|ethics|case/|nyaya|swipe|chitra|answer-guides|story-notes|exam-plan|exam-book|downloads/notes/)")),
     ("Mock tests & AIBE", re.compile(r"^/(exam\.html|mock|aibe)")),
     ("Eklavya", re.compile(r"eklavya")),
@@ -7173,7 +7173,7 @@ def _usage_subject(path):
     p = (path or "").lower()
     for label, key in USAGE_SUBJECTS:
         k1 = key[:-1] if key.endswith("1") else key
-        if f"/{key}/" in p or f"sem1-{k1}" in p or (not key.endswith("1") and re.search(rf"(/|^){key}([-_/.]|$)", p)):
+        if f"/{key}/" in p or f"/sem1/{key}-" in p or f"sem1-{k1}" in p or (not key.endswith("1") and re.search(rf"(/|^){key}([-_/.]|$)", p)):
             return label
     return None
 
