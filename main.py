@@ -6945,7 +6945,7 @@ def live_users():
 _TS_CACHE = {}
 SECTION_RULES = [
     ("Sem 1 notes", re.compile(r"^/sem1")),
-    ("Sem 5 study notes", re.compile(r"^/(exam-answer-notes|visual-notes|quick-revision|top-10-answers|ethics-viva|cpc|bnss|banking|adr|ethics|case/|nyaya|swipe|chitra)")),
+    ("Sem 5 study notes", re.compile(r"^/(exam-answer-notes|visual-notes|quick-revision|top-10-answers|ethics-viva|cpc|bnss|banking|adr|ethics|case/|nyaya|swipe|chitra|answer-guides|story-notes|exam-plan|exam-book|downloads/notes/)")),
     ("Mock tests & AIBE", re.compile(r"^/(exam\.html|mock|aibe)")),
     ("Eklavya", re.compile(r"eklavya")),
     ("Tools", re.compile(r"^/(jewellery|metal|resume|sarukulu|age-calculator|calculator|tools)")),
@@ -7083,10 +7083,24 @@ def format_traffic_message(s, analysis=None):
     q = s.get("quiz") or {}
     if q.get("tests") or q.get("shares"):
         L.append(f"\n🎓 Ethics quiz (all time): {q.get('tests', 0)} taken · {q.get('shares', 0)} certificates shared")
+    if s.get("usage"):
+        try:
+            L.extend(format_usage_lines(s["usage"]))
+        except Exception:
+            pass
     L.append("\n🟢 Live view: lawsticker-ai.com/admin/live.html")
     if analysis:
         L.append(f"\n🤖 <b>What it means</b>\n{analysis}")
     return "\n".join(L)
+
+
+def usage_prompt_block(s):
+    u = s.get("usage")
+    if not u:
+        return ""
+    t = "; ".join(f"{x['name']} {x['people']} people (read {x['read']}, download {x['download']}, web {x['web']})" for x in u["types"][:8])
+    return (f"How the study material was used in the last {u['days']} days: PDFs read in the browser {u['pdf']['read']}, downloaded {u['pdf']['download']}. "
+            f"By kind: {t}. If this usage data is present, include one sentence on what kind of material to publish next.\n")
 
 
 def build_traffic_analysis_prompt(s):
@@ -7108,7 +7122,190 @@ Facts about the site, so you don't misread the data:
 - Students share links in WhatsApp groups; that usually shows up as Direct traffic.
 - Page counts are not user journeys: never say people moved from one page to another.
 
+{usage_prompt_block(s)}
 Write 3 to 4 plain sentences: what stood out, how it compares with the previous period, and one specific, low-effort thing worth trying next. If there are fewer than 50 people, say the sample is small. Don't use the words "proves" or "confirms". No headings, no bullet points."""
+
+
+
+# ---------------------------------------------------------------------------
+# Usage summary: how students use the notes (read in the browser vs download,
+# which kinds of material, which semester and subject). Built from the
+# site_action beacons (clicks) and site_visit beacons (web pages) in Cloud Logging.
+
+USAGE_TYPES = [   # (label, regex on the file or page path) — first match wins
+    ("Answer writing guides", re.compile(r"Answer_Writing_Guide|answer-guide", re.I)),
+    ("Practice papers", re.compile(r"Practice_Paper", re.I)),
+    ("Full exam answer notes", re.compile(r"Exam_Answer_Notes_All|_All_\d+_Clusters", re.I)),
+    ("One cluster at a time", re.compile(r"_Cluster\d", re.I)),
+    ("Past papers analysis", re.compile(r"PYQ|Question_Bank", re.I)),
+    ("Original question papers", re.compile(r"Original_Scans|Question_Papers", re.I)),
+    ("Wall posters and road maps", re.compile(r"Wall_Poster|Road_Map|road-map", re.I)),
+    ("Number finder", re.compile(r"Number_Finder|cpc-numbers", re.I)),
+    ("Exam book", re.compile(r"exam-book|Exam_Book", re.I)),
+    ("Story notes", re.compile(r"story-notes|/story/", re.I)),
+    ("Visual notes and mind maps", re.compile(r"visual-notes|mindmap", re.I)),
+    ("Quick revision", re.compile(r"quick-revision|Quick_Revision", re.I)),
+    ("Top 10 answers", re.compile(r"top-10", re.I)),
+    ("Case stories", re.compile(r"^/case/", re.I)),
+]
+USAGE_SUBJECTS = [("Contract", "contract1"), ("Family Law", "family1"), ("Constitution", "constitution1"), ("Torts", "torts1"),
+                  ("Environment", "env1"), ("CPC", "cpc"), ("BNSS", "bnss"), ("Banking", "banking"), ("ADR", "adr"), ("Ethics", "ethics")]
+_USAGE_CACHE = {}
+
+
+def _usage_type(path):
+    for name, rx in USAGE_TYPES:
+        if rx.search(path or ""):
+            return name
+    return None
+
+
+def _usage_sem(path):
+    p = (path or "").lower()
+    if "/sem1" in p or "sem1-" in p:
+        return "Sem 1"
+    if re.search(r"/(cpc|bnss|banking|adr|ethics)|exam-answer-notes|answer-guides|story-notes|exam-plan|exam-book|visual-notes|quick-revision|top-10", p):
+        return "Sem 5"
+    return None
+
+
+def _usage_subject(path):
+    p = (path or "").lower()
+    for label, key in USAGE_SUBJECTS:
+        k1 = key[:-1] if key.endswith("1") else key
+        if f"/{key}/" in p or f"sem1-{k1}" in p or (not key.endswith("1") and re.search(rf"(/|^){key}([-_/.]|$)", p)):
+            return label
+    return None
+
+
+def build_usage_summary(days=7):
+    days = max(1, min(int(days), 30))
+    hit = _USAGE_CACHE.get(days)
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    acts = _visits_from_cloud_logging(since, "site_action")
+    visits = [v for v in _visits_from_cloud_logging(since, "site_visit") if _usage_type(v.get("path")) or _usage_sem(v.get("path"))]
+    pdf = {"read": 0, "download": 0}
+    by_type, by_sem, by_subj, inpage = {}, {}, {}, {}
+
+    def add(d, key, mode, vid):
+        if not key:
+            return
+        e = d.setdefault(key, {"read": 0, "download": 0, "web": 0, "people": set()})
+        e[mode] += 1
+        if vid:
+            e["people"].add(vid)
+
+    for a in acts:
+        act, f, vid = a.get("action"), a.get("file") or "", a.get("vid")
+        if act in ("read", "download"):
+            pdf[act] += 1
+            add(by_type, _usage_type(f) or "Other PDFs", act, vid)
+            add(by_sem, _usage_sem(f) or _usage_sem(a.get("path")), act, vid)
+            add(by_subj, _usage_subject(f), act, vid)
+        else:
+            inpage[act] = inpage.get(act, 0) + 1
+    for v in visits:
+        pth, vid = v.get("path") or "", v.get("vid")
+        if pth.endswith(("exam-answer-notes.html", "answer-guides.html")) or pth in ("/story-notes/", "/visual-notes/"):
+            add(by_sem, _usage_sem(pth), "web", vid)   # index pages count for the semester, not as a kind of material
+            continue
+        add(by_type, _usage_type(pth), "web", vid)
+        add(by_sem, _usage_sem(pth), "web", vid)
+        add(by_subj, _usage_subject(pth), "web", vid)
+
+    def rows(d):
+        out = [{"name": k, "read": v["read"], "download": v["download"], "web": v["web"], "people": len(v["people"]),
+                "total": v["read"] + v["download"] + v["web"]} for k, v in d.items()]
+        return sorted(out, key=lambda x: (-x["people"], -x["total"]))
+
+    out = {"ok": True, "days": days, "pdf": pdf, "types": rows(by_type), "sems": rows(by_sem), "subjects": rows(by_subj),
+           "inpage": inpage, "actions_logged": len(acts)}
+    out["recommendations"] = usage_recommendations(out)
+    _USAGE_CACHE[days] = (time.time(), out)
+    return out
+
+
+def usage_recommendations(u):
+    """Plain rules on top of the counts; each tip says what it is based on."""
+    tips = []
+    r, d = u["pdf"]["read"], u["pdf"]["download"]
+    n = r + d
+    types = u["types"]
+    if n < 20:
+        tips.append(f"Only {n} PDF opens recorded so far, so treat the tips below as early signals. They firm up after about a week of tracking.")
+    if n:
+        share = round(r / n * 100)
+        if share >= 65:
+            tips.append(f"{share}% of PDF opens are read in the browser, not downloaded: keep new material phone-first (big text, one topic per screen, tap-to-jump index). Print versions can come second.")
+        elif share <= 35:
+            tips.append(f"{100 - share}% of PDF opens are downloads: students keep or print the notes, so a print-ready A4 copy matters for every new item.")
+        else:
+            tips.append(f"Opens are split between reading in the browser ({share}%) and downloading ({100 - share}%): keep offering both buttons for new material.")
+    if types:
+        top = types[0]
+        tips.append(f"Most used kind of material: {top['name']} ({top['people']} people). Making more of this kind, for the subjects or semester that lack it, is the safest bet.")
+        new = [t for t in types if t["name"] in ("Answer writing guides", "Practice papers")]
+        for t in new:
+            if t["people"]:
+                nxt = "make practice papers for Sem 5 too" if t["name"] == "Practice papers" else "use the same format for new material"
+                tips.append(f"{t['name']} (new): {t['people']} people so far. If this keeps rising, {nxt}.")
+        low = [t for t in types[1:] if t["people"] <= 1 and t["total"] <= 2]
+        if low and n >= 20:
+            tips.append("Barely used: " + ", ".join(t["name"] for t in low[:3]) + ". Promote them once on WhatsApp before making more of the same kind.")
+    sems = {x["name"]: x["people"] for x in u["sems"]}
+    if sems.get("Sem 1") and sems.get("Sem 5"):
+        a, b = sems["Sem 1"], sems["Sem 5"]
+        if a >= 2 * b:
+            tips.append(f"Sem 1 students outnumber Sem 5 ({a} vs {b} people): new first-year material will reach the most students.")
+        elif b >= 2 * a:
+            tips.append(f"Sem 5 students outnumber Sem 1 ({b} vs {a} people): keep the Sem 5 exam material at the front.")
+    if u["subjects"]:
+        s0 = u["subjects"][0]
+        tips.append(f"Most-opened subject: {s0['name']} ({s0['people']} people). Add the next new item there first.")
+    ip = u["inpage"]
+    if ip.get("topic_open"):
+        tips.append(f"In the answer guides, {ip['topic_open']} topics were opened" + (f", {ip['mastered']} marked as mastered" if ip.get("mastered") else "") +
+                    (f", and Test me was used {ip['test_me']} times" if ip.get("test_me") else "") + ".")
+    return tips
+
+
+def format_usage_lines(u):
+    L = [f"\n📥 <b>How the notes were used</b> (last {u['days']} days)"]
+    r, d = u["pdf"]["read"], u["pdf"]["download"]
+    if r + d:
+        L.append(f"  📖 Read in browser {r} ({round(r / (r + d) * 100)}%) · ⬇️ Downloaded {d} ({round(d / (r + d) * 100)}%)")
+    for t in u["types"][:7]:
+        parts = []
+        if t["read"]:
+            parts.append(f"📖{t['read']}")
+        if t["download"]:
+            parts.append(f"⬇️{t['download']}")
+        if t["web"]:
+            parts.append(f"🌐{t['web']}")
+        L.append(f"  • {t['name']}: {t['people']} people · " + " ".join(parts))
+    if u["sems"]:
+        L.append("  🎓 " + " · ".join(f"{x['name']} {x['people']} people" for x in u["sems"]))
+    if u["subjects"]:
+        L.append("  📚 Top subjects: " + " · ".join(f"{x['name']} {x['people']}" for x in u["subjects"][:5]))
+    if u["recommendations"]:
+        L.append("\n💡 <b>What to publish next</b>")
+        for tip in u["recommendations"][:6]:
+            L.append(f"  • {tip}")
+    return L
+
+
+@app.route('/api/usage-summary', methods=['GET'])
+def usage_summary():
+    try:
+        days = int(request.args.get("days", 7))
+    except ValueError:
+        days = 7
+    try:
+        return jsonify(build_usage_summary(days))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)[:200]}), 502
 
 
 GA4_DIGEST_STATE_FILE = "ga4-digest-state.json"
@@ -7164,6 +7361,10 @@ def ga4_daily_digest():
     except Exception as e:
         return jsonify({"ok": False, "error": f"Could not fetch GA4 data: {str(e)[:300]}"}), 502
     rows = summary["pages"]
+    try:
+        summary = dict(summary, usage=build_usage_summary(7))
+    except Exception as ue:
+        print(f"usage summary failed: {ue}", flush=True)
     analysis = None
     if not rows:
         msg = f"📊 <b>Site traffic — {summary['label']}</b>\n\nNo traffic recorded in this window."
@@ -10154,6 +10355,21 @@ def record_visit():
     if not isinstance(d, dict):
         return ("", 204)
     now = datetime.now(timezone.utc)
+    if d.get("k") == "act":
+        # A click on a note (PDF read in the browser, PDF download, share) or an in-page action
+        # such as opening a topic in an answer guide. Logged for the usage summary.
+        act = {
+            "kind": "site_action",
+            "ts": now.isoformat(),
+            "action": _visit_str(d.get("a"), 30),
+            "file": _visit_str(d.get("f"), 300),
+            "path": _visit_str(d.get("p"), 300),
+            "item": _visit_str(d.get("x"), 80),
+            "vid": _visit_str(d.get("v"), 40),
+            "sid": _visit_str(d.get("s"), 40),
+        }
+        print(json.dumps({"severity": "INFO", "message": f"action {act['action']} {act['file'] or act['item']}", **act}), flush=True)
+        return ("", 204)
     hit = {
         "kind": "site_visit",
         "id": hashlib.sha1(f"{now.timestamp()}{random.random()}".encode()).hexdigest()[:12],
@@ -10176,9 +10392,9 @@ def record_visit():
     return ("", 204)
 
 
-def _visits_from_cloud_logging(since):
+def _visits_from_cloud_logging(since, kind="site_visit"):
     token = _get_gcp_access_token()
-    flt = ('jsonPayload.kind="site_visit" AND timestamp>="%s"' % since.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    flt = ('jsonPayload.kind="%s" AND timestamp>="%s"' % (kind, since.strftime("%Y-%m-%dT%H:%M:%SZ")))
     out, page_token = [], None
     for _ in range(6):   # up to 6 x 1000 hits per request
         body = {"resourceNames": [f"projects/{_GCP_PROJECT}"], "filter": flt,
@@ -10193,7 +10409,7 @@ def _visits_from_cloud_logging(since):
             res = json.loads(resp.read().decode())
         for e in res.get("entries", []):
             p = e.get("jsonPayload") or {}
-            if p.get("kind") == "site_visit":
+            if p.get("kind") == kind:
                 out.append(p)
         page_token = res.get("nextPageToken")
         if not page_token:
