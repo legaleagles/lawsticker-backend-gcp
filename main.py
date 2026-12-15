@@ -10618,16 +10618,24 @@ _QUIZ_HITS = {}
 
 @app.route('/api/quiz-event', methods=['POST'])
 def quiz_event():
-    """Counts practice-quiz completions and certificate shares (aggregates only,
-    no names or IPs stored) in data/quiz-stats.json on the site repo."""
+    """Counts practice-quiz completions, certificate shares and mock-paper PDF
+    downloads (aggregates only, no names or IPs stored) in data/quiz-stats.json
+    on the site repo."""
     ua = request.headers.get("User-Agent", "")
     if not ua or _VISIT_BOT_RE.search(ua):
         return jsonify({"ok": False}), 400
     body = request.get_json(force=True, silent=True) or {}
     quiz = str(body.get("q") or "")
     ev = str(body.get("e") or "")
-    if quiz not in ("ethics",) or ev not in ("test", "share"):
+    # abhyasa-*: downloads of the Abhyasa rehearsal-paper PDFs (abhyasa*.html), counted per paper.
+    allowed = {"ethics": ("test", "share"), "abhyasa-cpc": ("download",), "abhyasa-bnss": ("download",), "abhyasa-banking": ("download",), "abhyasa-adr": ("download",), "abhyasa-ethics": ("download",),
+               # abhyasa-quiz-*: completed rounds of the Abhyasa Recall Quiz (abhyasa-*-quiz.html), counted per paper.
+               "abhyasa-quiz-cpc": ("test",), "abhyasa-quiz-bnss": ("test",), "abhyasa-quiz-banking": ("test",)}
+    if ev not in allowed.get(quiz, ()):
         return jsonify({"ok": False, "error": "bad event"}), 400
+    fkey = str(body.get("f") or "")
+    if quiz.startswith("abhyasa-") and fkey not in ("p1", "p2", "p3"):
+        return jsonify({"ok": False, "error": "bad file"}), 400
     ip, now = get_client_ip(), time.time()
     hits = [t for t in _QUIZ_HITS.get(ip, []) if now - t < 3600]
     if len(hits) >= 30:
@@ -10636,22 +10644,25 @@ def quiz_event():
     token = os.environ.get("SITE_REPO_TOKEN")
     if not token:
         return jsonify({"ok": False, "error": "Not configured"}), 503
-    key = "tests" if ev == "test" else "shares"
+    key = {"test": "tests", "share": "shares", "download": "downloads"}[ev]
 
     def update(data):
         data = data if isinstance(data, dict) else {}
-        q = data.setdefault(quiz, {"tests": 0, "shares": 0})
+        q = data.setdefault(quiz, {"tests": 0, "shares": 0} if quiz == "ethics" else {})
         q[key] = int(q.get(key, 0)) + 1
+        if fkey:
+            files = q.setdefault("files", {})
+            files[fkey] = int(files.get(fkey, 0)) + 1
         day = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
         days = q.setdefault("days", {})
-        d = days.setdefault(day, {"tests": 0, "shares": 0})
+        d = days.setdefault(day, {"tests": 0, "shares": 0} if quiz == "ethics" else {})
         d[key] = int(d.get(key, 0)) + 1
         for old in sorted(days)[:-30]:
             days.pop(old, None)
         data["updated"] = datetime.now(timezone.utc).isoformat()
         return data
     try:
-        data = github_get_put_with_retry(QUIZ_STATS_FILE, token, update, f"Quiz {quiz}: +1 {key}")
+        data = github_get_put_with_retry(QUIZ_STATS_FILE, token, update, f"Quiz {quiz}: +1 {key}" + (f" ({fkey})" if fkey else ""))
     except Exception:
         return jsonify({"ok": False}), 502
     return jsonify({"ok": True, **data.get(quiz, {})})
