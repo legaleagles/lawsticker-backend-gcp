@@ -6936,6 +6936,92 @@ def live_users():
 
 
 # ---------------------------------------------------------------------------
+# Section stats: public, aggregate-only counts for one section of the site
+# (now only "abhyasa"): readers active right now (GA4 Realtime, last 5 and 30
+# minutes, page titles containing "Abhyasa") and distinct users since launch
+# (GA4 Data API, page paths containing "abhyasa"). No personal data. Realtime
+# figures are cached for 60 seconds and totals for 15 minutes.
+# ---------------------------------------------------------------------------
+_SECTION_CFG = {"abhyasa": {"title": "Abhyasa", "path": "abhyasa", "since": "2026-12-14",
+                            "keys": (("CPC", "cpc"), ("BNSS", "bnss"), ("Banking", "banking"),
+                                     ("ADR", "adr"), ("Ethics", "ethics"), ("Mix", "pairs"))}}
+_SECTION_CACHE = {}
+
+
+def _ga4_realtime_filtered(property_id, token, dims, metrics, contains, start_min=4, limit=50):
+    body = {"metrics": [{"name": m} for m in metrics],
+            "minuteRanges": [{"startMinutesAgo": start_min, "endMinutesAgo": 0}],
+            "dimensionFilter": {"filter": {"fieldName": "unifiedScreenName",
+                                           "stringFilter": {"matchType": "CONTAINS", "value": contains}}},
+            "limit": limit}
+    if dims:
+        body["dimensions"] = [{"name": d} for d in dims]
+    req = urllib.request.Request(
+        f"https://analyticsdata.googleapis.com/v1beta/properties/{property_id}:runRealtimeReport",
+        data=json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        res = json.loads(resp.read().decode())
+    return [([d["value"] for d in r.get("dimensionValues", [])],
+             [int(float(m["value"])) for m in r.get("metricValues", [])]) for r in res.get("rows", [])]
+
+
+def _section_key(cfg, title):
+    for word, key in cfg["keys"]:
+        if word.lower() in (title or "").lower():
+            return key
+    return "hub"
+
+
+@app.route('/api/section-stats', methods=['GET'])
+def section_stats():
+    name = (request.args.get("section") or "").strip().lower()
+    cfg = _SECTION_CFG.get(name)
+    if not cfg:
+        return jsonify({"ok": False, "error": "unknown section"}), 400
+    property_id = os.environ.get("GA4_PROPERTY_ID")
+    if not property_id:
+        return jsonify({"ok": False, "error": "GA4 not configured"}), 503
+    c = _SECTION_CACHE.setdefault(name, {"rt": None, "rt_t": 0, "tot": None, "tot_t": 0})
+    now = time.time()
+    try:
+        token = None
+        if not c["rt"] or now - c["rt_t"] > 60:
+            token = _get_gcp_access_token()
+            t5 = _ga4_realtime_filtered(property_id, token, [], ["activeUsers"], cfg["title"], start_min=4)
+            t30 = _ga4_realtime_filtered(property_id, token, [], ["activeUsers"], cfg["title"], start_min=29)
+            per = _ga4_realtime_filtered(property_id, token, ["unifiedScreenName"], ["activeUsers"], cfg["title"], start_min=29)
+            live = {}
+            for d, m in per:
+                k = _section_key(cfg, d[0])
+                live[k] = live.get(k, 0) + m[0]
+            c["rt"] = {"active_now": t5[0][1][0] if t5 else 0, "active_30min": t30[0][1][0] if t30 else 0, "live": live}
+            c["rt_t"] = now
+        if not c["tot"] or now - c["tot_t"] > 900:
+            token = token or _get_gcp_access_token()
+            flt = {"filter": {"fieldName": "pagePath", "stringFilter": {"matchType": "CONTAINS", "value": cfg["path"]}}}
+            rng = [{"startDate": cfg["since"], "endDate": "today"}]
+            tot = _ga4_report_raw(property_id, token, {"dateRanges": rng, "metrics": [{"name": "totalUsers"}], "dimensionFilter": flt})
+            today = _ga4_report_raw(property_id, token, {"dateRanges": [{"startDate": "today", "endDate": "today"}],
+                                                         "metrics": [{"name": "totalUsers"}], "dimensionFilter": flt})
+            pages = _ga4_report_raw(property_id, token, {"dateRanges": rng, "dimensions": [{"name": "pagePath"}],
+                                                         "metrics": [{"name": "totalUsers"}], "dimensionFilter": flt, "limit": 50})
+            val = lambda r: int(float(r["rows"][0]["metricValues"][0]["value"])) if r.get("rows") else 0
+            per_page = {}
+            for r in pages.get("rows", []):
+                p = r["dimensionValues"][0]["value"].split("?")[0].split("#")[0]
+                per_page[p] = per_page.get(p, 0) + int(float(r["metricValues"][0]["value"]))
+            c["tot"] = {"total_users": val(tot), "today_users": val(today), "pages": per_page}
+            c["tot_t"] = now
+    except Exception:
+        if not (c["rt"] and c["tot"]):
+            return jsonify({"ok": False, "error": "GA4 unavailable"}), 502
+    out = {"ok": True, "section": name, **(c["rt"] or {}), **(c["tot"] or {}),
+           "source": "Google Analytics 4", "generated_at": datetime.now(timezone.utc).isoformat()}
+    return jsonify(out)
+
+
+# ---------------------------------------------------------------------------
 # Traffic summary: one builder used by the Telegram digest and by the
 # admin live page (/api/traffic-summary). Real totals come from a report
 # with no dimension (summing per-page users double-counts people who read
