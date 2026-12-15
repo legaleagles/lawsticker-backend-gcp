@@ -10630,7 +10630,7 @@ def quiz_event():
     # abhyasa-*: downloads of the Abhyasa rehearsal-paper PDFs (abhyasa*.html), counted per paper.
     allowed = {"ethics": ("test", "share"), "abhyasa-cpc": ("download",), "abhyasa-bnss": ("download",), "abhyasa-banking": ("download",), "abhyasa-adr": ("download",), "abhyasa-ethics": ("download",),
                # abhyasa-quiz-*: completed rounds of the Abhyasa Recall Quiz (abhyasa-*-quiz.html), counted per paper.
-               "abhyasa-quiz-cpc": ("test",), "abhyasa-quiz-bnss": ("test",), "abhyasa-quiz-banking": ("test",)}
+               "abhyasa-quiz-cpc": ("test",), "abhyasa-quiz-bnss": ("test",), "abhyasa-quiz-banking": ("test",), "abhyasa-quiz-adr": ("test",), "abhyasa-quiz-ethics": ("test",)}
     if ev not in allowed.get(quiz, ()):
         return jsonify({"ok": False, "error": "bad event"}), 400
     fkey = str(body.get("f") or "")
