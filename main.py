@@ -41,7 +41,12 @@ from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfReader
 
 app = Flask(__name__)
-CORS(app, origins=["https://lawsticker-ai.com"])
+# The poetry site (durga.pedagopu.com) may call only the poem-votes routes;
+# everything else stays limited to lawsticker-ai.com.
+CORS(app, resources={
+    r"/api/poem-votes.*": {"origins": ["https://durga.pedagopu.com"]},
+    r"/.*": {"origins": ["https://lawsticker-ai.com"]},
+})
 
 REPO = "legaleagles/LabourLaw2"
 GITHUB_API = "https://api.github.com"
@@ -10817,6 +10822,108 @@ def site_stats():
     resp = jsonify(out)
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+
+# ---------------------------------------------------------------------------
+# Poem likes / dislikes for Durga's poetry site (durga.pedagopu.com).
+# Counts live in poem-votes.json on the "votes" branch of legaleagles/durga-poems
+# (a non-Pages branch, so a vote never triggers a site rebuild). If the token
+# cannot write there, they fall back to poem-votes.json in this site's repo.
+# One vote per device per poem is enforced in the browser; the server only
+# moves counts (prev -> new), clamps at zero and rate-limits per IP.
+# ---------------------------------------------------------------------------
+POEM_VOTES_REPO = "legaleagles/durga-poems"
+POEM_VOTES_BRANCH = "votes"
+POEM_VOTES_FILE = "poem-votes.json"
+_PV_SLUG = re.compile(r"^[a-z0-9-]{1,60}$")
+_PV_CACHE = {"t": 0, "data": None}
+_pv_hits = {}
+
+
+def _pv_req(url, token, data=None, method="GET", timeout=10):
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": f"token {token}", "Accept": "application/vnd.github+json", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def _pv_load(token):
+    """Returns (data, sha, where) — where is 'poems' or 'site'."""
+    try:
+        d = _pv_req(f"{GITHUB_API}/repos/{POEM_VOTES_REPO}/contents/{POEM_VOTES_FILE}?ref={POEM_VOTES_BRANCH}", token)
+        return json.loads(base64.b64decode(d["content"]).decode()), d["sha"], "poems"
+    except urllib.error.HTTPError as e:
+        if e.code not in (403, 404):
+            raise
+    data, sha = github_get(POEM_VOTES_FILE, token, timeout=10)
+    return data, sha, "site"
+
+
+def _pv_save(token, data, sha, where, message):
+    body = json.dumps(data, indent=1, ensure_ascii=False).encode()
+    if where == "poems":
+        payload = {"message": message, "content": base64.b64encode(body).decode(), "branch": POEM_VOTES_BRANCH}
+        if sha:
+            payload["sha"] = sha
+        _pv_req(f"{GITHUB_API}/repos/{POEM_VOTES_REPO}/contents/{POEM_VOTES_FILE}", token,
+                data=json.dumps(payload).encode(), method="PUT")
+    else:
+        github_put(POEM_VOTES_FILE, token, data, sha, message, timeout=10)
+
+
+@app.route('/api/poem-votes', methods=['GET'])
+def poem_votes_get():
+    now = time.time()
+    if _PV_CACHE["data"] is None or now - _PV_CACHE["t"] > 20:
+        token = os.environ.get("SITE_REPO_TOKEN")
+        try:
+            data, _, _ = _pv_load(token)
+            _PV_CACHE.update(t=now, data=(data or {}).get("poems", {}))
+        except Exception:
+            if _PV_CACHE["data"] is None:
+                return jsonify({"ok": False, "error": "Votes unavailable right now."}), 502
+    resp = jsonify({"ok": True, "poems": _PV_CACHE["data"]})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route('/api/poem-votes', methods=['POST'])
+def poem_votes_post():
+    body = request.get_json(force=True, silent=True) or {}
+    slug = str(body.get("slug", ""))
+    vote = body.get("vote")
+    prev = body.get("prev")
+    if not _PV_SLUG.match(slug) or vote not in ("like", "dislike", None) or prev not in ("like", "dislike", None) or vote == prev:
+        return jsonify({"ok": False, "error": "Bad vote."}), 400
+    if not _jf_rate_ok("pv:" + _jf_ip(), limit=60, window=3600):
+        return jsonify({"ok": False, "error": "Too many votes - please try again later."}), 429
+    token = os.environ.get("SITE_REPO_TOKEN")
+    if not token:
+        return jsonify({"ok": False, "error": "Server misconfiguration."}), 500
+    for attempt in range(4):
+        try:
+            data, sha, where = _pv_load(token)
+            data = data if isinstance(data, dict) else {}
+            poems = data.setdefault("poems", {})
+            if slug not in poems and len(poems) >= 500:
+                return jsonify({"ok": False, "error": "Unknown poem."}), 400
+            c = poems.setdefault(slug, {"like": 0, "dislike": 0})
+            if prev:
+                c[prev] = max(0, int(c.get(prev, 0)) - 1)
+            if vote:
+                c[vote] = int(c.get(vote, 0)) + 1
+            data["updated_at"] = datetime.now(timezone.utc).isoformat()
+            _pv_save(token, data, sha, where, f"Poem vote: {slug}")
+            _PV_CACHE.update(t=time.time(), data=poems)
+            return jsonify({"ok": True, "counts": c})
+        except urllib.error.HTTPError as e:
+            if e.code in (409, 422) and attempt < 3:
+                continue
+            return jsonify({"ok": False, "error": "Could not save the vote."}), 502
+        except Exception:
+            return jsonify({"ok": False, "error": "Could not save the vote."}), 502
+    return jsonify({"ok": False, "error": "Busy - please try again."}), 503
 
 
 if os.environ.get("K_SERVICE"):  # only on Cloud Run, not in local tests
