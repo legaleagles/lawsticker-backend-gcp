@@ -10839,6 +10839,7 @@ POEM_VOTES_FILE = "poem-votes.json"
 _PV_SLUG = re.compile(r"^[a-z0-9-]{1,60}$")
 _PV_CACHE = {"t": 0, "data": None}
 _pv_hits = {}
+_PV_MODE = {"site": False}  # flips to True if the token can read but not write the poems repo
 
 
 def _pv_req(url, token, data=None, method="GET", timeout=10):
@@ -10850,9 +10851,22 @@ def _pv_req(url, token, data=None, method="GET", timeout=10):
 
 def _pv_load(token):
     """Returns (data, sha, where) — where is 'poems' or 'site'."""
+    if _PV_MODE["site"]:
+        data, sha = github_get(POEM_VOTES_FILE, token, timeout=10)
+        return data, sha, "site"
     try:
         d = _pv_req(f"{GITHUB_API}/repos/{POEM_VOTES_REPO}/contents/{POEM_VOTES_FILE}?ref={POEM_VOTES_BRANCH}", token)
-        return json.loads(base64.b64decode(d["content"]).decode()), d["sha"], "poems"
+        data = json.loads(base64.b64decode(d["content"]).decode())
+        if not (data or {}).get("poems"):
+            # Empty here: a fresh instance may not know that earlier votes went to the fallback file.
+            try:
+                sdata, ssha = github_get(POEM_VOTES_FILE, token, timeout=10)
+                if (sdata or {}).get("poems"):
+                    _PV_MODE["site"] = True
+                    return sdata, ssha, "site"
+            except Exception:
+                pass
+        return data, d["sha"], "poems"
     except urllib.error.HTTPError as e:
         if e.code not in (403, 404):
             raise
@@ -10918,6 +10932,9 @@ def poem_votes_post():
             _PV_CACHE.update(t=time.time(), data=poems)
             return jsonify({"ok": True, "counts": c})
         except urllib.error.HTTPError as e:
+            if e.code in (403, 404) and not _PV_MODE["site"]:
+                _PV_MODE["site"] = True  # no write access to the poems repo: keep counts in this site's repo
+                continue
             if e.code in (409, 422) and attempt < 3:
                 continue
             return jsonify({"ok": False, "error": "Could not save the vote."}), 502
